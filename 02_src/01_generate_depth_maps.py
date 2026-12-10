@@ -140,10 +140,10 @@ def main():
     print(f"Odczytana ogniskowa kamery: {focal_px:.2f} px")
     print(f"Aktywne providery ONNX Runtime: {PROVIDERS}\n")
 
-    # Zebranie wszystkich zdjęć z wszystkich 4 podfolderów sekwencji
-    image_paths = sorted(DIR_IMAGES.rglob("*.png"))
+    # Tylko lewa kamera: GT, pozy i SGBM odnoszą się do left_*, right_* podwajałoby czas i psuło parowanie
+    image_paths = sorted(DIR_IMAGES.rglob("left_*.png"))
     if not image_paths:
-        raise FileNotFoundError(f"Nie znaleziono żadnych plików .png w {DIR_IMAGES}")
+        raise FileNotFoundError(f"Nie znaleziono plików left_*.png w {DIR_IMAGES}")
     print(f"Znaleziono łącznie {len(image_paths)} zdjęć w {DIR_IMAGES}.\n")
 
     roi_h = ROI_ROWS[1] - ROI_ROWS[0]
