@@ -162,7 +162,7 @@ def main():
             print(f"[POMINIĘTO] Brak wyników dla modelu: {model_key}")
             continue
 
-        pred_files = sorted(model_pred_dir.rglob("*.tif"))
+        pred_files = sorted(model_pred_dir.rglob("left_*.tif"))  # tylko lewa kamera (GT jest dla left_*)
         image_metrics = []
         sampled_errors = []
 

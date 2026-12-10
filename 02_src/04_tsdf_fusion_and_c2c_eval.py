@@ -224,7 +224,7 @@ def main():
 
         for seq_dir in seq_dirs:
             seq_name = seq_dir.name
-            depth_files = sorted(seq_dir.glob("*.tif"))
+            depth_files = sorted(seq_dir.glob("left_*.tif"))  # right_* z pozami lewej kamery rozmywa TSDF
             if not depth_files:
                 continue
 

@@ -184,7 +184,7 @@ def evaluate_model_folder(model_dir: Path, gt_index: dict[tuple[str, str], Path]
     metrics_list = []
     sampled_errors = []
 
-    for pred_path in sorted(model_dir.rglob("*.tif")):
+    for pred_path in sorted(model_dir.rglob("left_*.tif")):
         seq_name = pred_path.parent.name
         ts = extract_timestamp(pred_path.stem)
         gt_path = gt_index.get((seq_name, ts))
@@ -242,7 +242,7 @@ def evaluate_model_folder(model_dir: Path, gt_index: dict[tuple[str, str], Path]
 
 def save_visual_comparison_panel(gt_index: dict[tuple[str, str], Path], save_path: Path):
     """Generuje planszę porównawczą (RGB, GT, SGBM oraz 4 modele MDE) do readme.md."""
-    sample_tif = next(DIR_DEPTH_MAPS.glob("unidepthv2/*/*.tif"), None)
+    sample_tif = next(DIR_DEPTH_MAPS.glob("unidepthv2/*/left_*.tif"), None)
     if sample_tif is None:
         return
 
@@ -351,7 +351,7 @@ def main():
         corr_dir = DIR_DEPTH_MAPS / f"{model_key}_corrected"
         slopes, intercepts = [], []
 
-        for pred_path in sorted(raw_dir.rglob("*.tif")):
+        for pred_path in sorted(raw_dir.rglob("left_*.tif")):
             seq_name = pred_path.parent.name
             sgbm_path = sgbm_dir / seq_name / pred_path.name
             if not sgbm_path.exists():
