@@ -1,5 +1,7 @@
+import argparse
 import re
 import time
+from collections import defaultdict
 from pathlib import Path
 import cv2
 import numpy as np
@@ -183,21 +185,52 @@ def postprocess_output(
 
 
 # ############################ GŁÓWNA PĘTLA ###################################
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Inferencja map głębi MDE (ONNX) dla obrazów left_*.png")
+    parser.add_argument("--step", type=int, default=1,
+                        help="co która klatka w każdej sekwencji (np. 5 = co piąta); domyślnie wszystkie")
+    parser.add_argument("--max-frames", type=int, default=None,
+                        help="maks. liczba klatek na sekwencję (np. 3 do szybkiego testu)")
+    parser.add_argument("--models", nargs="+", choices=list(MODELS_CONFIG), default=list(MODELS_CONFIG),
+                        help="które modele liczyć; domyślnie wszystkie 4")
+    return parser.parse_args()
+
+
+def select_frames(image_paths: list[Path], step: int, max_frames: int | None) -> list[Path]:
+    """Wybiera co step-tą klatkę i najwyżej max_frames klatek osobno w każdej sekwencji."""
+    by_seq: dict[str, list[Path]] = defaultdict(list)
+    for p in sorted(image_paths):
+        by_seq[p.parent.name].append(p)
+
+    selected = []
+    for seq_name in sorted(by_seq):
+        frames = by_seq[seq_name][::max(1, step)]
+        if max_frames is not None:
+            frames = frames[:max_frames]
+        selected.extend(frames)
+    return selected
+
+
 def main():
+    args = parse_args()
     focal_px = load_focal_length_from_yaml(PATH_CAMERA_YAML)
     print(f"Odczytana ogniskowa kamery: {focal_px:.2f} px")
     print(f"Aktywne providery ONNX Runtime: {PROVIDERS}\n")
 
     # Tylko lewa kamera: GT, pozy i SGBM odnoszą się do left_*, right_* podwajałoby czas i psuło parowanie
-    image_paths = sorted(DIR_IMAGES.rglob("left_*.png"))
-    if not image_paths:
+    all_paths = sorted(DIR_IMAGES.rglob("left_*.png"))
+    if not all_paths:
         raise FileNotFoundError(f"Nie znaleziono plików left_*.png w {DIR_IMAGES}")
-    print(f"Znaleziono łącznie {len(image_paths)} zdjęć w {DIR_IMAGES}.\n")
+    image_paths = select_frames(all_paths, args.step, args.max_frames)
+    print(f"Znaleziono łącznie {len(all_paths)} zdjęć w {DIR_IMAGES}; "
+          f"do przetworzenia {len(image_paths)} (step={args.step}, max_frames={args.max_frames}).\n")
 
     roi_h = ROI_ROWS[1] - ROI_ROWS[0]
     roi_w = ROI_COLS[1] - ROI_COLS[0]
 
     for model_key, cfg in MODELS_CONFIG.items():
+        if model_key not in args.models:
+            continue
         model_path = DIR_MODELS / cfg["filename"]
         if not model_path.exists():
             print(f"[POMINIĘTO] Brak pliku modelu: {model_path}")
