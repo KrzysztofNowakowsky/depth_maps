@@ -2,3 +2,16 @@
 03_output/depth_maps/
 03_output/tsdf_meshes/
 03_output/point_clouds_c2c/
+
+# Python / system
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
+
+# Duże pliki danych i modeli (trzymamy poza repo)
+*.onnx
+*.las
+*.laz
+*.zip
