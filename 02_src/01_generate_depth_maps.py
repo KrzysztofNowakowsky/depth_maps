@@ -41,6 +41,9 @@ MODELS_CONFIG = {
         "default_hw": (616, 1064),
         "norm_type": "imagenet",
         "canonical_focal": 1000.0,  # przeliczenie głębi kanonicznej Metric3D na metryczną
+        # Jak w oryginalnym Metric3D: jedna skala dla obu osi + dopełnienie pasami do 616x1064.
+        # Rozciąganie obrazu dawałoby różne fx i fy, a wzór na głębię zakłada jedną ogniskową.
+        "keep_aspect": True,
     },
 }
 
@@ -84,12 +87,17 @@ def preprocess_image(
     input_w: int,
     norm_type: str = "imagenet",
     target_dtype=np.float32,
-) -> np.ndarray:
-    """Przygotowuje obraz wejściowy do formatu NCHW dla wybranej sieci ONNX."""
+    keep_aspect: bool = False,
+) -> tuple[np.ndarray, dict]:
+    """Przygotowuje obraz wejściowy do formatu NCHW dla wybranej sieci ONNX.
+
+    Zwraca tensor oraz informację o skalowaniu:
+    - scale: skala obrazu względem ROI (przy keep_aspect jedna dla obu osi),
+    - top, left, new_h, new_w: położenie właściwego obrazu wewnątrz tensora (bez pasów).
+    """
     # Konwersja BGR -> RGB (sieci MDE były trenowane na obrazach RGB)
     img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-    resized = cv2.resize(img_rgb, (input_w, input_h), interpolation=cv2.INTER_CUBIC)
-    x = resized.astype(np.float32) / 255.0
+    x_full = img_rgb.astype(np.float32) / 255.0
 
     if norm_type == "half":
         mean = np.array([0.5, 0.5, 0.5], dtype=np.float32)
@@ -98,18 +106,41 @@ def preprocess_image(
         mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
         std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
+    src_h, src_w = img_rgb.shape[:2]
+    if keep_aspect:
+        scale = min(input_h / src_h, input_w / src_w)
+        new_h, new_w = round(src_h * scale), round(src_w * scale)
+        top, left = (input_h - new_h) // 2, (input_w - new_w) // 2
+        resized = cv2.resize(x_full, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        # Pasy wypełnione średnią -> po normalizacji równe 0
+        x = np.empty((input_h, input_w, 3), dtype=np.float32)
+        x[:] = mean
+        x[top:top + new_h, left:left + new_w] = resized
+    else:
+        scale = input_w / src_w
+        new_h, new_w, top, left = input_h, input_w, 0, 0
+        x = cv2.resize(x_full, (input_w, input_h), interpolation=cv2.INTER_CUBIC)
+
     x = (x - mean) / std
     x = np.transpose(x, (2, 0, 1))
     x = np.expand_dims(x, axis=0)
-    return x.astype(target_dtype)
+    resize_info = {"scale": scale, "top": top, "left": left, "new_h": new_h, "new_w": new_w}
+    return x.astype(target_dtype), resize_info
+
+
+def crop_padding(depth: np.ndarray, info: dict, input_h: int, input_w: int) -> np.ndarray:
+    """Wycina z mapy głębi obszar bez pasów (uwzględnia wyjście w innej rozdzielczości niż wejście)."""
+    sy, sx = depth.shape[0] / input_h, depth.shape[1] / input_w
+    t, l = round(info["top"] * sy), round(info["left"] * sx)
+    h, w = round(info["new_h"] * sy), round(info["new_w"] * sx)
+    return depth[t:t + h, l:l + w]
 
 
 def postprocess_output(
     model_key: str,
     onnx_output: list[np.ndarray],
     focal_px: float,
-    roi_w: int,
-    input_w: int,
+    scale: float,
 ) -> np.ndarray:
     """Wyciąga 2D mapę głębi w metrach z wyjścia konkretnego modelu ONNX."""
     raw = onnx_output[0]
@@ -125,10 +156,11 @@ def postprocess_output(
 
     depth = depth.astype(np.float32)
 
-    # Metric3D zwraca głębię w przestrzeni kamery kanonicznej (f = 1000 px)
+    # Metric3D zwraca głębię w przestrzeni kamery kanonicznej (f = 1000 px).
+    # Ogniskowa obrazu podanego do sieci = f kamery * skala obrazu (jedna dla obu osi).
     if model_key == "metric3d_convnext_large":
         canonical_f = MODELS_CONFIG[model_key]["canonical_focal"]
-        scaled_focal = focal_px * (input_w / float(roi_w))
+        scaled_focal = focal_px * scale
         depth = depth * (scaled_focal / canonical_f)
 
     return depth
@@ -188,12 +220,13 @@ def main():
                 image_color = image[:, :, :3]
 
             image_roi = image_color[ROI_ROWS[0]:ROI_ROWS[1], ROI_COLS[0]:ROI_COLS[1], :]
-            onnx_input = preprocess_image(
+            onnx_input, resize_info = preprocess_image(
                 image_roi,
                 input_h=input_h,
                 input_w=input_w,
                 norm_type=cfg["norm_type"],
                 target_dtype=target_dtype,
+                keep_aspect=cfg.get("keep_aspect", False),
             )
 
             feed_dict = {input_name: onnx_input}
@@ -204,7 +237,8 @@ def main():
                 feed_dict[second_input.name] = np.array([focal_px], dtype=second_dtype)
 
             onnx_output = session.run(None, feed_dict)
-            depth_roi = postprocess_output(model_key, onnx_output, focal_px, roi_w, input_w)
+            depth_roi = postprocess_output(model_key, onnx_output, focal_px, resize_info["scale"])
+            depth_roi = crop_padding(depth_roi, resize_info, input_h, input_w)
 
             # Dopasowanie rozdzielczości do wycinka ROI i osadzenie w pełnym kadrze
             depth_roi_resized = cv2.resize(depth_roi, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
