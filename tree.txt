@@ -1,0 +1,45 @@
+NAZWA_REPOZYTORIUM/
+│
+├── 01_input/                                         <-- FOLDER TWORZONY LOKALNIE (nie trafia na GitHub)
+│   ├── ground_truth/                                 <-- Rozpakowane archiwa z RODBUK (08_ground_truth_depth_maps)
+│   │   ├── 2026_04_07-14_05_46/                      (pliki .tif z mapami referencyjnymi)
+│   │   ├── 2026_04_07-14_24_22/
+│   │   ├── 2026_04_07-14_24_55/
+│   │   └── 2026_04_07-14_27_44/
+│   │
+│   ├── images/                                       <-- Rozpakowane zdjęcia SLAM z MS Teams
+│   │   ├── 2026_04_07-14_05_46/                      (pliki left_*.png oraz right_*.png)
+│   │   ├── 2026_04_07-14_24_22/
+│   │   ├── 2026_04_07-14_24_55/
+│   │   └── 2026_04_07-14_27_44/
+│   │
+│   ├── models/                                       <-- 4 modele ONNX pobrane z MS Teams
+│   │   ├── depth_anything_v2_vitl_indoor_dynamic.onnx
+│   │   ├── metric3d_convnext_large.onnx
+│   │   ├── model_fp16.onnx
+│   │   └── unidepthv2.onnx
+│   │
+│   ├── transformation_to_ground_truth/               <-- Rozpakowane pozy z MS Teams
+│   │   ├── 2026_04_07-14_05_46/
+│   │   ├── 2026_04_07-14_24_22/
+│   │   ├── 2026_04_07-14_24_55/
+│   │   └── 2026_04_07-14_27_44/
+│   │
+│   ├── ground_truth_point_cloud.las                  <-- Plik .las pobrany z RODBUK (wkleić luzem do 01_input/)
+│   └── camera_data_for_stereorectified_images.yaml   <-- Plik YAML z MS Teams (wkleić luzem do 01_input/)
+│
+├── 02_src/                                           <-- KOD Z REPOZYTORIUM GITHUB
+│   ├── 01_generate_depth_maps.py
+│   ├── 02_evaluate_vs_ground_truth.py
+│   ├── 03_sgbm_and_linear_correction.py
+│   └── 04_tsdf_fusion_and_c2c_eval.py
+│
+├── 03_output/                                        <-- UTWORZY SIĘ AUTOMATYCZNIE PO URUCHOMIENIU SKRYPTÓW
+│   ├── depth_maps/                                   (wygenerowane mapy głębi .tif)
+│   ├── tsdf_meshes/                                  (modele 3D .ply z fuzji TSDF)
+│   ├── point_clouds_c2c/                             (chmury błędów C2C .ply do CloudCompare)
+│   └── evaluation/                                   (tabele .csv i wykresy .png do wstawienia w readme.md)
+│
+├── .gitignore                                        <-- Wpisać: 01_input/ oraz 03_output/depth_maps/
+├── requirements.txt                                  <-- Lista pakietów do pip install -r requirements.txt
+└── readme.md                                         <-- Dokumentacja projektu i wyniki na GitHuba
