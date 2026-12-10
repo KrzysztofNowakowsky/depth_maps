@@ -1,0 +1,12 @@
+numpy
+opencv-python
+PyYAML
+matplotlib
+scipy
+open3d
+laspy
+
+# Domyślnie tryb CPU. Jeśli komputer posiada kartę NVIDIA z CUDA,
+# zakomentuj 'onnxruntime' i odkomentuj 'onnxruntime-gpu':
+onnxruntime
+# onnxruntime-gpu
