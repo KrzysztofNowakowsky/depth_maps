@@ -1,0 +1,224 @@
+import re
+import time
+from pathlib import Path
+import cv2
+import numpy as np
+import onnxruntime as ort
+import yaml
+
+
+# ############################## KONFIGURACJA #################################
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+DIR_IMAGES = PROJECT_ROOT / "01_input" / "images"
+DIR_MODELS = PROJECT_ROOT / "01_input" / "models"
+PATH_CAMERA_YAML = PROJECT_ROOT / "01_input" / "camera_data_for_stereorectified_images.yaml"
+DIR_OUTPUT_DEPTH = PROJECT_ROOT / "03_output" / "depth_maps"
+
+# Parametry ROI zgodne z kodem przykładowym
+ROI_ROWS = (34, 918)
+ROI_COLS = (88, 1270)
+
+# Lista 4 rekomendowanych modeli z prezentacji
+MODELS_CONFIG = {
+    "unidepthv2": {
+        "filename": "unidepthv2.onnx",
+        "default_hw": (462, 616),
+        "norm_type": "imagenet",
+    },
+    "depth_anything_v2": {
+        "filename": "depth_anything_v2_vitl_indoor_dynamic.onnx",
+        "default_hw": (518, 518),
+        "norm_type": "imagenet",
+    },
+    "depth_pro": {
+        "filename": "model_fp16.onnx",
+        "default_hw": (1536, 1536),
+        "norm_type": "half",  # mean=0.5, std=0.5
+    },
+    "metric3d_convnext_large": {
+        "filename": "metric3d_convnext_large.onnx",
+        "default_hw": (616, 1064),
+        "norm_type": "imagenet",
+        "canonical_focal": 1000.0,  # przeliczenie głębi kanonicznej Metric3D na metryczną
+    },
+}
+
+# Dostawcy ONNX Runtime (użyje CUDA jeśli dostępne, w przeciwnym razie CPU)
+AVAILABLE_PROVIDERS = ort.get_available_providers()
+PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"] if "CUDAExecutionProvider" in AVAILABLE_PROVIDERS else ["CPUExecutionProvider"]
+
+
+# ########################### FUNKCJE POMOCNICZE ##############################
+def load_focal_length_from_yaml(yaml_path: Path) -> float:
+    """Wczytuje ogniskową Camera1.fx [px] z pliku camera_data_for_stereorectified_images.yaml."""
+    fallback_fx = 556.254285
+    if not yaml_path.exists():
+        print(f"[UWAGA] Brak pliku YAML kamery: {yaml_path}. Używam domyślnego f = {fallback_fx} px.")
+        return fallback_fx
+
+    raw_text = yaml_path.read_text(encoding="utf-8", errors="ignore")
+    cleaned_lines = [line for line in raw_text.splitlines() if not line.strip().startswith("%YAML")]
+    data = yaml.safe_load("\n".join(cleaned_lines))
+
+    if isinstance(data, dict):
+        for key in ("Camera1.fx", "Camera.fx", "fx", "f", "focal_length"):
+            if key in data:
+                return float(data[key])
+
+    print(f"[UWAGA] Nie znaleziono klucza ogniskowej w YAML. Używam f = {fallback_fx} px.")
+    return fallback_fx
+
+
+def get_model_input_hw(input_meta, default_hw: tuple[int, int]) -> tuple[int, int]:
+    """Odczytuje docelową wysokość i szerokość tensora z metadanych modelu ONNX."""
+    shape = input_meta.shape
+    if len(shape) == 4 and isinstance(shape[2], int) and isinstance(shape[3], int):
+        return (shape[2], shape[3])
+    return default_hw
+
+
+def preprocess_image(
+    img_bgr: np.ndarray,
+    input_h: int,
+    input_w: int,
+    norm_type: str = "imagenet",
+    target_dtype=np.float32,
+) -> np.ndarray:
+    """Przygotowuje obraz wejściowy do formatu NCHW dla wybranej sieci ONNX."""
+    # Konwersja BGR -> RGB (sieci MDE były trenowane na obrazach RGB)
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    resized = cv2.resize(img_rgb, (input_w, input_h), interpolation=cv2.INTER_CUBIC)
+    x = resized.astype(np.float32) / 255.0
+
+    if norm_type == "half":
+        mean = np.array([0.5, 0.5, 0.5], dtype=np.float32)
+        std = np.array([0.5, 0.5, 0.5], dtype=np.float32)
+    else:
+        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+    x = (x - mean) / std
+    x = np.transpose(x, (2, 0, 1))
+    x = np.expand_dims(x, axis=0)
+    return x.astype(target_dtype)
+
+
+def postprocess_output(
+    model_key: str,
+    onnx_output: list[np.ndarray],
+    focal_px: float,
+    roi_w: int,
+    input_w: int,
+) -> np.ndarray:
+    """Wyciąga 2D mapę głębi w metrach z wyjścia konkretnego modelu ONNX."""
+    raw = onnx_output[0]
+
+    if model_key == "unidepthv2":
+        # UniDepth zwraca (1, 3, H, W) jako współrzędne (X, Y, Z) -> kanał 2 to głębia Z
+        if raw.ndim == 4 and raw.shape[1] >= 3:
+            depth = raw[:, 2:3, :, :][0, 0]
+        else:
+            depth = np.squeeze(raw)
+    else:
+        depth = np.squeeze(raw)
+
+    depth = depth.astype(np.float32)
+
+    # Metric3D zwraca głębię w przestrzeni kamery kanonicznej (f = 1000 px)
+    if model_key == "metric3d_convnext_large":
+        canonical_f = MODELS_CONFIG[model_key]["canonical_focal"]
+        scaled_focal = focal_px * (input_w / float(roi_w))
+        depth = depth * (scaled_focal / canonical_f)
+
+    return depth
+
+
+# ############################ GŁÓWNA PĘTLA ###################################
+def main():
+    focal_px = load_focal_length_from_yaml(PATH_CAMERA_YAML)
+    print(f"Odczytana ogniskowa kamery: {focal_px:.2f} px")
+    print(f"Aktywne providery ONNX Runtime: {PROVIDERS}\n")
+
+    # Zebranie wszystkich zdjęć z wszystkich 4 podfolderów sekwencji
+    image_paths = sorted(DIR_IMAGES.rglob("*.png"))
+    if not image_paths:
+        raise FileNotFoundError(f"Nie znaleziono żadnych plików .png w {DIR_IMAGES}")
+    print(f"Znaleziono łącznie {len(image_paths)} zdjęć w {DIR_IMAGES}.\n")
+
+    roi_h = ROI_ROWS[1] - ROI_ROWS[0]
+    roi_w = ROI_COLS[1] - ROI_COLS[0]
+
+    for model_key, cfg in MODELS_CONFIG.items():
+        model_path = DIR_MODELS / cfg["filename"]
+        if not model_path.exists():
+            print(f"[POMINIĘTO] Brak pliku modelu: {model_path}")
+            continue
+
+        print("=" * 70)
+        print(f"MODEL: {model_key} ({cfg['filename']})")
+        print("=" * 70)
+
+        # Sesję ONNX tworzymy RAZ dla danego modelu
+        session = ort.InferenceSession(str(model_path), providers=PROVIDERS)
+        inputs_meta = session.get_inputs()
+        input_meta = inputs_meta[0]
+        input_name = input_meta.name
+
+        target_dtype = np.float16 if "float16" in input_meta.type else np.float32
+        input_h, input_w = get_model_input_hw(input_meta, cfg["default_hw"])
+        print(f"Wejście ONNX: name='{input_name}', shape={input_meta.shape}, dtype={input_meta.type} -> używane HW=({input_h}, {input_w})")
+
+        t_start = time.perf_counter()
+
+        for idx, img_path in enumerate(image_paths, start=1):
+            seq_name = img_path.parent.name
+            out_dir = DIR_OUTPUT_DEPTH / model_key / seq_name
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_file = out_dir / f"{img_path.stem}.tif"
+
+            image = cv2.imread(str(img_path), cv2.IMREAD_UNCHANGED)
+            if image is None:
+                print(f"  [BŁĄD] Nie można wczytać obrazu: {img_path}")
+                continue
+
+            if image.ndim == 2:
+                image_color = np.stack((image, image, image), axis=-1)
+            else:
+                image_color = image[:, :, :3]
+
+            image_roi = image_color[ROI_ROWS[0]:ROI_ROWS[1], ROI_COLS[0]:ROI_COLS[1], :]
+            onnx_input = preprocess_image(
+                image_roi,
+                input_h=input_h,
+                input_w=input_w,
+                norm_type=cfg["norm_type"],
+                target_dtype=target_dtype,
+            )
+
+            feed_dict = {input_name: onnx_input}
+            # Obsługa ewentualnego drugiego wejścia (f_px) w modelu Depth Pro
+            if len(inputs_meta) > 1:
+                second_input = inputs_meta[1]
+                second_dtype = np.float16 if "float16" in second_input.type else np.float32
+                feed_dict[second_input.name] = np.array([focal_px], dtype=second_dtype)
+
+            onnx_output = session.run(None, feed_dict)
+            depth_roi = postprocess_output(model_key, onnx_output, focal_px, roi_w, input_w)
+
+            # Dopasowanie rozdzielczości do wycinka ROI i osadzenie w pełnym kadrze
+            depth_roi_resized = cv2.resize(depth_roi, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
+            depth_map = np.zeros(image_color.shape[:2], dtype=np.float32)
+            depth_map[ROI_ROWS[0]:ROI_ROWS[1], ROI_COLS[0]:ROI_COLS[1]] = depth_roi_resized
+
+            cv2.imwrite(str(out_file), depth_map)
+
+            if idx % 20 == 0 or idx == len(image_paths):
+                print(f"  Przetworzono {idx}/{len(image_paths)} zdjęć...")
+
+        elapsed = time.perf_counter() - t_start
+        print(f"Zakończono model '{model_key}' w {elapsed:.2f} s (śr. {elapsed / len(image_paths):.3f} s/obraz).\n")
+
+
+if __name__ == "__main__":
+    main()

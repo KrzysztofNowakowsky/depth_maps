@@ -1,0 +1,4 @@
+01_input/
+03_output/depth_maps/
+03_output/tsdf_meshes/
+03_output/point_clouds_c2c/
