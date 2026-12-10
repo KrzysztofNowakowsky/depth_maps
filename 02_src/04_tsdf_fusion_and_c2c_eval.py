@@ -58,18 +58,32 @@ def load_camera_intrinsics(yaml_path: Path) -> dict[str, float]:
         "cy": 479.549637,
     }
     if not yaml_path.exists():
+        print(f"[UWAGA] Brak pliku YAML {yaml_path}. Używam parametrów z kodu: {params}")
         return params
 
     raw_text = yaml_path.read_text(encoding="utf-8", errors="ignore")
     cleaned = "\n".join(line for line in raw_text.splitlines() if not line.strip().startswith("%YAML"))
     data = yaml.safe_load(cleaned)
-    if isinstance(data, dict):
-        params["width"] = int(data.get("Camera.width", params["width"]))
-        params["height"] = int(data.get("Camera.height", params["height"]))
-        params["fx"] = float(data.get("Camera1.fx", params["fx"]))
-        params["fy"] = float(data.get("Camera1.fy", params["fy"]))
-        params["cx"] = float(data.get("Camera1.cx", params["cx"]))
-        params["cy"] = float(data.get("Camera1.cy", params["cy"]))
+    data = data if isinstance(data, dict) else {}
+
+    key_map = {
+        "width": ("Camera.width", int),
+        "height": ("Camera.height", int),
+        "fx": ("Camera1.fx", float),
+        "fy": ("Camera1.fy", float),
+        "cx": ("Camera1.cx", float),
+        "cy": ("Camera1.cy", float),
+    }
+    missing = []
+    for name, (key, cast) in key_map.items():
+        if key in data:
+            params[name] = cast(data[key])
+        else:
+            missing.append(key)
+
+    print(f"Parametry kamery: {params}")
+    if missing:
+        print(f"[UWAGA] Brak kluczy {missing} w YAML, użyto wartości z kodu. Dostępne klucze: {sorted(data.keys())}")
     return params
 
 
@@ -239,18 +253,26 @@ def main():
             seq_dists_vis = []
             integrated_in_seq = 0
 
+            # Liczniki pominiętych klatek: ciche pomijanie ukrywałoby np. zły format pliku pozy
+            skipped = {"brak pozy": 0, "nieczytelna poza": 0, "nieczytelna mapa": 0}
+
             for depth_path in depth_files:
                 ts = extract_timestamp(depth_path.stem)
                 pose_path = transform_index.get((seq_name, ts))
                 if pose_path is None:
+                    skipped["brak pozy"] += 1
                     continue
 
                 T_w_c = load_transform_matrix(pose_path)
                 if T_w_c is None:
+                    if skipped["nieczytelna poza"] == 0:
+                        print(f"  [UWAGA] Nie rozpoznano formatu pozy: {pose_path.name}")
+                    skipped["nieczytelna poza"] += 1
                     continue
 
                 depth_map = cv2.imread(str(depth_path), cv2.IMREAD_UNCHANGED)
                 if depth_map is None:
+                    skipped["nieczytelna mapa"] += 1
                     continue
 
                 depth_clean = depth_map.astype(np.float32)
@@ -287,6 +309,8 @@ def main():
                     # Zachowanie co 4. punktu do zapisu wizualnej chmury błędów C2C
                     seq_points_vis.append(pts_world[::4])
                     seq_dists_vis.append(dists[::4])
+
+            print(f"  {seq_name}: zintegrowano {integrated_in_seq}/{len(depth_files)} klatek, pominięto: {skipped}")
 
             if integrated_in_seq > 0:
                 mesh = volume.extract_triangle_mesh()
