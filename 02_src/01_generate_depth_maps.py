@@ -30,6 +30,10 @@ MODELS_CONFIG = {
         "filename": "depth_anything_v2_vitl_indoor_dynamic.onnx",
         "default_hw": (518, 518),
         "norm_type": "imagenet",
+        # Model "dynamic": zamiast rozciągać do 518x518, krótszy bok = 518 z zachowaniem
+        # proporcji, oba boki zaokrąglone do wielokrotności 14 (rozmiar patcha ViT)
+        "dynamic_short_side": 518,
+        "multiple_of": 14,
     },
     "depth_pro": {
         "filename": "model_fp16.onnx",
@@ -73,12 +77,24 @@ def load_focal_length_from_yaml(yaml_path: Path) -> float:
     return fallback_fx
 
 
-def get_model_input_hw(input_meta, default_hw: tuple[int, int]) -> tuple[int, int]:
-    """Odczytuje docelową wysokość i szerokość tensora z metadanych modelu ONNX."""
+def get_model_input_hw(input_meta, cfg: dict, roi_h: int, roi_w: int) -> tuple[int, int]:
+    """Odczytuje docelową wysokość i szerokość tensora z metadanych modelu ONNX.
+
+    Przy dynamicznym wejściu i ustawionym 'dynamic_short_side' rozmiar liczony jest
+    z proporcji ROI, żeby nie deformować obrazu.
+    """
     shape = input_meta.shape
     if len(shape) == 4 and isinstance(shape[2], int) and isinstance(shape[3], int):
         return (shape[2], shape[3])
-    return default_hw
+
+    short_side = cfg.get("dynamic_short_side")
+    if short_side:
+        mult = cfg.get("multiple_of", 1)
+        scale = short_side / min(roi_h, roi_w)
+        h = max(mult, round(roi_h * scale / mult) * mult)
+        w = max(mult, round(roi_w * scale / mult) * mult)
+        return (h, w)
+    return cfg["default_hw"]
 
 
 def preprocess_image(
@@ -198,8 +214,11 @@ def main():
         input_name = input_meta.name
 
         target_dtype = np.float16 if "float16" in input_meta.type else np.float32
-        input_h, input_w = get_model_input_hw(input_meta, cfg["default_hw"])
+        input_h, input_w = get_model_input_hw(input_meta, cfg, roi_h, roi_w)
         print(f"Wejście ONNX: name='{input_name}', shape={input_meta.shape}, dtype={input_meta.type} -> używane HW=({input_h}, {input_w})")
+        for extra in inputs_meta[1:]:
+            print(f"  Dodatkowe wejście: name='{extra.name}', shape={extra.shape}, dtype={extra.type}")
+        print(f"  Wyjścia: {[(o.name, o.shape) for o in session.get_outputs()]}")
 
         t_start = time.perf_counter()
 
@@ -230,13 +249,23 @@ def main():
             )
 
             feed_dict = {input_name: onnx_input}
-            # Obsługa ewentualnego drugiego wejścia (f_px) w modelu Depth Pro
+            # Obsługa ewentualnego drugiego wejścia (f_px) w modelu Depth Pro.
+            # Sieć widzi obraz przeskalowany z ROI, więc ogniskowa musi być w pikselach
+            # obrazu wejściowego (f * skala), a nie w pikselach pełnego kadru.
             if len(inputs_meta) > 1:
                 second_input = inputs_meta[1]
                 second_dtype = np.float16 if "float16" in second_input.type else np.float32
-                feed_dict[second_input.name] = np.array([focal_px], dtype=second_dtype)
+                f_input = focal_px * resize_info["scale"]
+                feed_dict[second_input.name] = np.array([f_input], dtype=second_dtype)
 
             onnx_output = session.run(None, feed_dict)
+
+            # Diagnostyka (1. klatka): jeśli model sam szacuje ogniskową, porównaj ze znaną
+            if idx == 1:
+                for out_meta, out_val in zip(session.get_outputs(), onnx_output):
+                    if "focal" in out_meta.name.lower() or "fov" in out_meta.name.lower():
+                        print(f"  [INFO] {out_meta.name} = {np.asarray(out_val).ravel()[:1]} "
+                              f"(znana ogniskowa w skali wejścia: {focal_px * resize_info['scale']:.1f} px)")
             depth_roi = postprocess_output(model_key, onnx_output, focal_px, resize_info["scale"])
             depth_roi = crop_padding(depth_roi, resize_info, input_h, input_w)
 
