@@ -37,14 +37,28 @@ def load_stereo_params(yaml_path: Path) -> tuple[float, float]:
     fx = 556.254285
     base = 0.3040628
     if not yaml_path.exists():
+        print(f"[UWAGA] Brak pliku YAML {yaml_path}. Używam wartości z kodu: fx={fx}, Base={base}")
         return fx, base
 
     raw_text = yaml_path.read_text(encoding="utf-8", errors="ignore")
     cleaned = "\n".join(line for line in raw_text.splitlines() if not line.strip().startswith("%YAML"))
     data = yaml.safe_load(cleaned)
-    if isinstance(data, dict):
-        fx = float(data.get("Camera1.fx", data.get("fx", fx)))
-        base = float(data.get("Base", data.get("base", base)))
+    data = data if isinstance(data, dict) else {}
+
+    fx_key = next((k for k in ("Camera1.fx", "fx") if k in data), None)
+    base_key = next((k for k in ("Base", "base", "Stereo.b", "Camera.bf") if k in data), None)
+    if fx_key:
+        fx = float(data[fx_key])
+    if base_key == "Camera.bf":
+        # Format ORB-SLAM: bf = baza * fx -> baza = bf / fx
+        base = float(data[base_key]) / fx
+    elif base_key:
+        base = float(data[base_key])
+
+    print(f"Parametry stereo: fx={fx:.4f} px ({fx_key or 'WARTOŚĆ Z KODU'}), "
+          f"Base={base:.6f} m ({base_key or 'WARTOŚĆ Z KODU'})")
+    if fx_key is None or base_key is None:
+        print(f"[UWAGA] Brak klucza w YAML. Dostępne klucze: {sorted(data.keys())}")
     return fx, base
 
 
