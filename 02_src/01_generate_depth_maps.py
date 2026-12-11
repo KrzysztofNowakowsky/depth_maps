@@ -88,6 +88,26 @@ def resolve_providers(choice: str) -> list[str]:
     return [wanted] if wanted == PROVIDER_NAMES["cpu"] else [wanted, PROVIDER_NAMES["cpu"]]
 
 
+def create_session(model_path: Path, providers: list[str]):
+    """Tworzy sesję ONNX; przy błędzie optymalizatora grafu ponawia bez fuzji LayerNorm.
+
+    Depth Pro FP16 wywraca się w onnxruntime 1.2x na SimplifiedLayerNormFusion
+    ("Attempting to get index by a name which does not exist: InsertedPrecisionFreeCast...").
+    Zwraca None, gdy modelu nie da się wczytać — wtedy pomijamy go zamiast przerywać cały przebieg.
+    """
+    try:
+        return ort.InferenceSession(str(model_path), providers=providers)
+    except Exception as err:  # noqa: BLE001 - onnxruntime rzuca własne typy wyjątków
+        print(f"[UWAGA] Błąd inicjalizacji sesji: {str(err)[:200]}")
+        print("        Ponawiam bez optymalizacji SimplifiedLayerNormFusion...")
+    try:
+        return ort.InferenceSession(str(model_path), providers=providers,
+                                    disabled_optimizers=["SimplifiedLayerNormFusion"])
+    except Exception as err:  # noqa: BLE001
+        print(f"[POMINIĘTO] Nie udało się wczytać modelu {model_path.name}: {str(err)[:200]}")
+        return None
+
+
 def gpu_memory_used_mb() -> float | None:
     """Zajęta pamięć GPU NVIDIA [MB] z nvidia-smi (None, jeśli brak karty NVIDIA)."""
     if shutil.which("nvidia-smi") is None:
@@ -324,7 +344,9 @@ def main():
         # Sesję ONNX tworzymy RAZ dla danego modelu
         gpu_mem_before = gpu_memory_used_mb()
         t_load = time.perf_counter()
-        session = ort.InferenceSession(str(model_path), providers=providers)
+        session = create_session(model_path, providers)
+        if session is None:
+            continue
         load_s = time.perf_counter() - t_load
         used_provider = session.get_providers()[0]
         print(f"Sesja załadowana w {load_s:.1f} s, provider: {used_provider}")
