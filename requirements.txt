@@ -5,6 +5,7 @@ matplotlib
 scipy
 open3d
 laspy
+psutil
 
 # Domyślnie tryb CPU. Jeśli komputer posiada kartę NVIDIA z CUDA,
 # zakomentuj 'onnxruntime' i odkomentuj 'onnxruntime-gpu':

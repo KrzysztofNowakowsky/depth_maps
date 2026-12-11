@@ -1,5 +1,9 @@
 import argparse
+import csv
+import platform
 import re
+import shutil
+import subprocess
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -7,6 +11,11 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 import yaml
+
+try:
+    import psutil  # pomiar pamięci RAM procesu (opcjonalnie)
+except ImportError:
+    psutil = None
 
 
 # ############################## KONFIGURACJA #################################
@@ -16,6 +25,11 @@ DIR_IMAGES = PROJECT_ROOT / "01_input" / "images"
 DIR_MODELS = PROJECT_ROOT / "01_input" / "models"
 PATH_CAMERA_YAML = PROJECT_ROOT / "01_input" / "camera_data_for_stereorectified_images.yaml"
 DIR_OUTPUT_DEPTH = PROJECT_ROOT / "03_output" / "depth_maps"
+PATH_BENCHMARK_CSV = PROJECT_ROOT / "03_output" / "evaluation" / "benchmark.csv"
+
+# Pierwsze klatki są wolniejsze (alokacja pamięci, kompilacja kerneli CUDA/CoreML),
+# więc nie wliczamy ich do średniego czasu
+WARMUP_FRAMES = 3
 
 # Parametry ROI zgodne z kodem przykładowym
 ROI_ROWS = (34, 918)
@@ -53,9 +67,72 @@ MODELS_CONFIG = {
     },
 }
 
-# Dostawcy ONNX Runtime (użyje CUDA jeśli dostępne, w przeciwnym razie CPU)
+# Dostawcy ONNX Runtime: "auto" = CUDA (NVIDIA), jeśli jest, w przeciwnym razie CPU.
+# CoreML (GPU/ANE na Macu) tylko na żądanie (--provider coreml): dla dużych ViT bywa wolniejszy niż CPU.
 AVAILABLE_PROVIDERS = ort.get_available_providers()
-PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"] if "CUDAExecutionProvider" in AVAILABLE_PROVIDERS else ["CPUExecutionProvider"]
+PROVIDER_NAMES = {
+    "cuda": "CUDAExecutionProvider",
+    "coreml": "CoreMLExecutionProvider",
+    "cpu": "CPUExecutionProvider",
+}
+
+
+def resolve_providers(choice: str) -> list[str]:
+    """Zwraca listę providerów ONNX Runtime dla wyboru auto/cuda/coreml/cpu."""
+    if choice == "auto":
+        choice = "cuda" if PROVIDER_NAMES["cuda"] in AVAILABLE_PROVIDERS else "cpu"
+    wanted = PROVIDER_NAMES[choice]
+    if wanted not in AVAILABLE_PROVIDERS:
+        raise RuntimeError(f"Provider {wanted} niedostępny. Dostępne: {AVAILABLE_PROVIDERS}. "
+                           f"Dla CUDA zainstaluj onnxruntime-gpu zamiast onnxruntime.")
+    return [wanted] if wanted == PROVIDER_NAMES["cpu"] else [wanted, PROVIDER_NAMES["cpu"]]
+
+
+def gpu_memory_used_mb() -> float | None:
+    """Zajęta pamięć GPU NVIDIA [MB] z nvidia-smi (None, jeśli brak karty NVIDIA)."""
+    if shutil.which("nvidia-smi") is None:
+        return None
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout
+        return float(out.strip().splitlines()[0])
+    except (subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
+def device_name() -> str:
+    """Krótka nazwa sprzętu do tabeli benchmarku."""
+    if shutil.which("nvidia-smi"):
+        try:
+            return subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                                  capture_output=True, text=True, timeout=10).stdout.strip().splitlines()[0]
+        except (subprocess.SubprocessError, IndexError):
+            pass
+    if platform.system() == "Darwin":  # Mac: np. "Apple M4" zamiast samego "arm"
+        try:
+            return subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],
+                                  capture_output=True, text=True, timeout=10).stdout.strip() or "Mac"
+        except subprocess.SubprocessError:
+            pass
+    return platform.processor() or platform.machine()
+
+
+def save_benchmark_rows(rows: list[dict]):
+    """Dopisuje wyniki do benchmark.csv, zastępując stare wiersze tego samego modelu na tym samym sprzęcie."""
+    PATH_BENCHMARK_CSV.parent.mkdir(parents=True, exist_ok=True)
+    existing = []
+    if PATH_BENCHMARK_CSV.exists():
+        with PATH_BENCHMARK_CSV.open(newline="", encoding="utf-8") as f:
+            existing = list(csv.DictReader(f))
+    new_keys = {(r["model"], r["provider"], r["device"]) for r in rows}
+    merged = [r for r in existing if (r["model"], r["provider"], r["device"]) not in new_keys] + rows
+    with PATH_BENCHMARK_CSV.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(merged)
+    print(f"Zapisano benchmark: {PATH_BENCHMARK_CSV}")
 
 
 # ########################### FUNKCJE POMOCNICZE ##############################
@@ -193,6 +270,8 @@ def parse_args() -> argparse.Namespace:
                         help="maks. liczba klatek na sekwencję (np. 3 do szybkiego testu)")
     parser.add_argument("--models", nargs="+", choices=list(MODELS_CONFIG), default=list(MODELS_CONFIG),
                         help="które modele liczyć; domyślnie wszystkie 4")
+    parser.add_argument("--provider", choices=["auto", *PROVIDER_NAMES], default="auto",
+                        help="auto = CUDA jeśli jest, inaczej CPU; coreml = GPU/ANE na Macu")
     return parser.parse_args()
 
 
@@ -213,9 +292,11 @@ def select_frames(image_paths: list[Path], step: int, max_frames: int | None) ->
 
 def main():
     args = parse_args()
+    providers = resolve_providers(args.provider)
     focal_px = load_focal_length_from_yaml(PATH_CAMERA_YAML)
     print(f"Odczytana ogniskowa kamery: {focal_px:.2f} px")
-    print(f"Aktywne providery ONNX Runtime: {PROVIDERS}\n")
+    print(f"Providery ONNX Runtime: {providers} (dostępne: {AVAILABLE_PROVIDERS})\n")
+    benchmark_rows = []
 
     # Tylko lewa kamera: GT, pozy i SGBM odnoszą się do left_*, right_* podwajałoby czas i psuło parowanie
     all_paths = sorted(DIR_IMAGES.rglob("left_*.png"))
@@ -241,7 +322,12 @@ def main():
         print("=" * 70)
 
         # Sesję ONNX tworzymy RAZ dla danego modelu
-        session = ort.InferenceSession(str(model_path), providers=PROVIDERS)
+        gpu_mem_before = gpu_memory_used_mb()
+        t_load = time.perf_counter()
+        session = ort.InferenceSession(str(model_path), providers=providers)
+        load_s = time.perf_counter() - t_load
+        used_provider = session.get_providers()[0]
+        print(f"Sesja załadowana w {load_s:.1f} s, provider: {used_provider}")
         inputs_meta = session.get_inputs()
         input_meta = inputs_meta[0]
         input_name = input_meta.name
@@ -254,8 +340,12 @@ def main():
         print(f"  Wyjścia: {[(o.name, o.shape) for o in session.get_outputs()]}")
 
         t_start = time.perf_counter()
+        infer_ms = []   # sam session.run (czas sieci)
+        frame_ms = []   # cała klatka: wczytanie, przygotowanie, sieć, zapis
+        gpu_mem_peak = gpu_mem_before
 
         for idx, img_path in enumerate(image_paths, start=1):
+            t_frame = time.perf_counter()
             seq_name = img_path.parent.name
             out_dir = DIR_OUTPUT_DEPTH / model_key / seq_name
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -291,7 +381,9 @@ def main():
                 f_input = focal_px * resize_info["scale"]
                 feed_dict[second_input.name] = np.array([f_input], dtype=second_dtype)
 
+            t_infer = time.perf_counter()
             onnx_output = session.run(None, feed_dict)
+            infer_time_ms = (time.perf_counter() - t_infer) * 1000.0
 
             # Diagnostyka (1. klatka): jeśli model sam szacuje ogniskową, porównaj ze znaną
             if idx == 1:
@@ -309,11 +401,48 @@ def main():
 
             cv2.imwrite(str(out_file), depth_map)
 
+            if idx > WARMUP_FRAMES:
+                infer_ms.append(infer_time_ms)
+                frame_ms.append((time.perf_counter() - t_frame) * 1000.0)
+            if idx == WARMUP_FRAMES + 1 or idx % 20 == 0:
+                mem = gpu_memory_used_mb()
+                if mem is not None and (gpu_mem_peak is None or mem > gpu_mem_peak):
+                    gpu_mem_peak = mem
+
             if idx % 20 == 0 or idx == len(image_paths):
                 print(f"  Przetworzono {idx}/{len(image_paths)} zdjęć...")
 
         elapsed = time.perf_counter() - t_start
-        print(f"Zakończono model '{model_key}' w {elapsed:.2f} s (śr. {elapsed / len(image_paths):.3f} s/obraz).\n")
+        print(f"Zakończono model '{model_key}' w {elapsed:.2f} s (śr. {elapsed / len(image_paths):.3f} s/obraz).")
+
+        if infer_ms:
+            ram_mb = psutil.Process().memory_info().rss / 2**20 if psutil else None
+            gpu_mb = (gpu_mem_peak - gpu_mem_before) if (gpu_mem_peak is not None and gpu_mem_before is not None) else None
+            row = {
+                "model": model_key,
+                "provider": used_provider.replace("ExecutionProvider", ""),
+                "device": device_name(),
+                "input_hw": f"{input_h}x{input_w}",
+                "frames_timed": len(infer_ms),
+                "infer_mean_ms": round(float(np.mean(infer_ms)), 1),
+                "infer_median_ms": round(float(np.median(infer_ms)), 1),
+                "infer_p90_ms": round(float(np.percentile(infer_ms, 90)), 1),
+                "frame_mean_ms": round(float(np.mean(frame_ms)), 1),
+                "fps_infer": round(1000.0 / float(np.mean(infer_ms)), 2),
+                "session_load_s": round(load_s, 1),
+                "ram_process_mb": round(ram_mb) if ram_mb is not None else "",
+                "gpu_mem_model_mb": round(gpu_mb) if gpu_mb is not None else "",
+            }
+            benchmark_rows.append(row)
+            print(f"  Benchmark: sieć {row['infer_mean_ms']} ms/klatkę ({row['fps_infer']} FPS), "
+                  f"cała klatka {row['frame_mean_ms']} ms\n")
+        else:
+            print(f"  [UWAGA] Za mało klatek do benchmarku (pierwsze {WARMUP_FRAMES} to rozgrzewka).\n")
+
+        del session  # zwolnienie pamięci GPU przed kolejnym modelem
+
+    if benchmark_rows:
+        save_benchmark_rows(benchmark_rows)
 
 
 if __name__ == "__main__":
