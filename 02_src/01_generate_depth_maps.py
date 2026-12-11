@@ -50,6 +50,10 @@ MODELS_CONFIG = {
         # proporcji, oba boki zaokrąglone do wielokrotności 14 (rozmiar patcha ViT)
         "dynamic_short_side": 518,
         "multiple_of": 14,
+        # Wersja "indoor" uczona na Hypersim (1024x768, fx = 886.81 px) nie zna ogniskowej kamery,
+        # więc zwraca głębię "dla kamery Hypersim". Przy krótszym boku 518 px ta ogniskowa to
+        # 886.81 * 518/768 = 598.1 px; głębię skalujemy przez f_nasza / f_Hypersim (jak w Metric3D).
+        "train_focal": 886.81 * 518 / 768,
     },
     "depth_pro": {
         "filename": "model_fp16.onnx",
@@ -59,7 +63,9 @@ MODELS_CONFIG = {
     "metric3d_convnext_large": {
         "filename": "metric3d_convnext_large.onnx",
         "default_hw": (616, 1064),
-        "norm_type": "imagenet",
+        # Ten ONNX sam normalizuje obraz (pierwsze węzły: Sub rgb_mean, Div rgb_std),
+        # więc dostaje surowe piksele RGB 0-255. Podwójna normalizacja dawała rozmytą mapę.
+        "norm_type": "raw255",
         "canonical_focal": 1000.0,  # przeliczenie głębi kanonicznej Metric3D na metryczną
         # Jak w oryginalnym Metric3D: jedna skala dla obu osi + dopełnienie pasami do 616x1064.
         # Rozciąganie obrazu dawałoby różne fx i fy, a wzór na głębię zakłada jedną ogniskową.
@@ -214,12 +220,20 @@ def preprocess_image(
     img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
     x_full = img_rgb.astype(np.float32) / 255.0
 
-    if norm_type == "half":
+    if norm_type == "raw255":
+        # Model normalizuje wewnątrz: podajemy piksele 0-255 bez normalizacji
+        x_full = img_rgb.astype(np.float32)
+        mean = np.zeros(3, dtype=np.float32)
+        std = np.ones(3, dtype=np.float32)
+        pad_value = np.array([123.675, 116.28, 103.53], dtype=np.float32)  # średnia ImageNet 0-255
+    elif norm_type == "half":
         mean = np.array([0.5, 0.5, 0.5], dtype=np.float32)
         std = np.array([0.5, 0.5, 0.5], dtype=np.float32)
+        pad_value = mean
     else:
         mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
         std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+        pad_value = mean
 
     src_h, src_w = img_rgb.shape[:2]
     if keep_aspect:
@@ -227,9 +241,9 @@ def preprocess_image(
         new_h, new_w = round(src_h * scale), round(src_w * scale)
         top, left = (input_h - new_h) // 2, (input_w - new_w) // 2
         resized = cv2.resize(x_full, (new_w, new_h), interpolation=cv2.INTER_AREA)
-        # Pasy wypełnione średnią -> po normalizacji równe 0
+        # Pasy wypełnione średnią -> po normalizacji (naszej albo wewnątrz modelu) równe 0
         x = np.empty((input_h, input_w, 3), dtype=np.float32)
-        x[:] = mean
+        x[:] = pad_value
         x[top:top + new_h, left:left + new_w] = resized
     else:
         scale = input_w / src_w
@@ -277,6 +291,10 @@ def postprocess_output(
         canonical_f = MODELS_CONFIG[model_key]["canonical_focal"]
         scaled_focal = focal_px * scale
         depth = depth * (scaled_focal / canonical_f)
+
+    # Depth Anything indoor: głębia liczona "dla kamery Hypersim" -> przeskalowanie ogniskowych
+    elif model_key == "depth_anything_v2":
+        depth = depth * (focal_px * scale / MODELS_CONFIG[model_key]["train_focal"])
 
     return depth
 
