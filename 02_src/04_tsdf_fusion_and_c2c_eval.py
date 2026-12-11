@@ -116,6 +116,23 @@ def load_transform_matrix(pose_path: Path) -> np.ndarray | None:
             return T
 
     text = pose_path.read_text(encoding="utf-8", errors="ignore")
+
+    # Format AGH VisualDepth (readme RODBUK, folder 07): nagłówek "x,y,z,qw,qx,qy,qz",
+    # czyli kwaternion "scalar first". Kolejność kolumn bierzemy z nagłówka, bo
+    # pomylenie qw z qx daje całkowicie zły obrót kamery.
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) >= 2 and re.search(r"[a-zA-Z]", lines[0]):
+        header = [h.strip().lower() for h in re.split(r"[,;\s]+", lines[0]) if h.strip()]
+        values = [float(v) for v in re.split(r"[,;\s]+", lines[1]) if v.strip()]
+        col = dict(zip(header, values))
+        if {"x", "y", "z", "qw", "qx", "qy", "qz"} <= col.keys():
+            # scipy oczekuje kolejności [qx, qy, qz, qw] (scalar last)
+            rot = Rotation.from_quat([col["qx"], col["qy"], col["qz"], col["qw"]]).as_matrix()
+            T = np.eye(4, dtype=np.float64)
+            T[:3, :3] = rot
+            T[:3, 3] = [col["x"], col["y"], col["z"]]
+            return T
+
     # Wyciągnięcie wszystkich liczb zmiennoprzecinkowych z pliku tekstowego / YAML / CSV
     nums = [float(x) for x in re.findall(r"[-+]?\d*\.\d+(?:[eE][-+]?\d+)?|[-+]?\d+", text)]
 
