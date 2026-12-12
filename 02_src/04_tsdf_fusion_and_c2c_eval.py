@@ -36,10 +36,12 @@ ROI_COLS = (88, 1270)
 
 # Modele do rekonstrukcji TSDF i ewaluacji 3D C2C
 MODELS_TO_EVALUATE = {
-    "unidepthv2": "UniDepth v2",
+    "unidepthv2": "UniDepth v2 (raw)",
+    "unidepthv2_corrected": "UniDepth v2 (SGBM corr.)",
     "depth_anything_v2": "Depth Anything V2 (raw)",
     "depth_anything_v2_corrected": "Depth Anything V2 (SGBM corr.)",
-    "depth_pro": "Depth Pro (FP16)",
+    "depth_pro": "Depth Pro (raw)",
+    "depth_pro_corrected": "Depth Pro (SGBM corr.)",
     "metric3d_convnext_large": "Metric3D (raw)",
     "metric3d_convnext_large_corrected": "Metric3D (SGBM corr.)",
     "sgbm": "StereoSGBM (OpenCV)",
