@@ -167,10 +167,21 @@ def find_and_load_las_cloud(input_dir: Path) -> cKDTree:
 
     las_path = las_files[0]
     print(f"Wczytywanie chmury punktów Ground Truth z pliku: {las_path} ...")
-    las = laspy.read(str(las_path))
-    gt_xyz = np.vstack((las.x, las.y, las.z)).T.astype(np.float64)
-    print(f"Wczytano {len(gt_xyz):,} punktów referencyjnych. Budowanie indeksu przestrzennego cKDTree...")
-    return cKDTree(gt_xyz)
+    # Chmura ma ~145 mln punktów: laspy.read + vstack + astype robiły kilka kopii po 3.5 GB
+    # (szczyt ~12 GB). Wczytujemy kawałkami do jednej z góry zaalokowanej tablicy float64,
+    # a cKDTree buduje indeks bez kopiowania danych (copy_data=False).
+    with laspy.open(str(las_path)) as reader:
+        n_points = reader.header.point_count
+        gt_xyz = np.empty((n_points, 3), dtype=np.float64)
+        start = 0
+        for chunk in reader.chunk_iterator(10_000_000):
+            end = start + len(chunk)
+            gt_xyz[start:end, 0] = chunk.x
+            gt_xyz[start:end, 1] = chunk.y
+            gt_xyz[start:end, 2] = chunk.z
+            start = end
+    print(f"Wczytano {n_points:,} punktów referencyjnych. Budowanie indeksu przestrzennego cKDTree...")
+    return cKDTree(gt_xyz, copy_data=False, balanced_tree=False, compact_nodes=False)
 
 
 def depth_to_world_points(
@@ -229,8 +240,10 @@ def main():
     DIR_EVAL_OUT.mkdir(parents=True, exist_ok=True)
 
     cam = load_camera_intrinsics(PATH_CAMERA_YAML)
-    intrinsics = o3d.camera.PinholeCameraIntrinsic(
-        cam["width"], cam["height"], cam["fx"], cam["fy"], cam["cx"], cam["cy"]
+    # Macierz K dla tensorowego API Open3D (VoxelBlockGrid)
+    intrinsics = o3d.core.Tensor(
+        [[cam["fx"], 0.0, cam["cx"]], [0.0, cam["fy"], cam["cy"]], [0.0, 0.0, 1.0]],
+        o3d.core.float64,
     )
     transform_index = build_transform_index(DIR_TRANSFORMS)
     if not transform_index:
@@ -260,10 +273,16 @@ def main():
                 continue
 
             # Kamień milowy 5: fuzja TSDF (slajdy 19-20)
-            volume = o3d.pipelines.integration.ScalableTSDFVolume(
-                voxel_length=VOXEL_LENGTH,
-                sdf_trunc=SDF_TRUNC,
-                color_type=o3d.pipelines.integration.TSDFVolumeColorType.Gray32,
+            # ScalableTSDFVolume (stare API) w open3d 0.20 zwracał pusty mesh nawet dla
+            # poprawnych danych, dlatego używamy tensorowego VoxelBlockGrid (te same parametry).
+            volume = o3d.t.geometry.VoxelBlockGrid(
+                attr_names=("tsdf", "weight", "color"),
+                attr_dtypes=(o3d.core.float32, o3d.core.float32, o3d.core.float32),
+                attr_channels=((1), (1), (3)),
+                voxel_size=VOXEL_LENGTH,
+                block_resolution=16,
+                block_count=10000,  # tablica rośnie sama; ~7.6 tys. bloków dla 84 klatek SGBM
+                device=o3d.core.Device("CPU:0"),
             )
 
             seq_points_vis = []
@@ -304,17 +323,18 @@ def main():
                 else:
                     img_rgb = np.full((cam["height"], cam["width"], 3), 180, dtype=np.uint8)
 
-                rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
-                    color=o3d.geometry.Image(img_rgb),
-                    depth=o3d.geometry.Image(depth_clean),
-                    depth_scale=DEPTH_SCALE,
-                    depth_trunc=DEPTH_TRUNC,
-                    convert_rgb_to_intensity=True,
-                )
+                depth_t = o3d.t.geometry.Image(o3d.core.Tensor(depth_clean))
+                color_t = o3d.t.geometry.Image(o3d.core.Tensor(img_rgb.astype(np.float32) / 255.0))
 
                 # Slajd 20: Open3D wymaga transformacji odwrotnej T_c_w = inv(T_w_c)
-                T_c_w = np.linalg.inv(T_w_c)
-                volume.integrate(rgbd, intrinsics, T_c_w)
+                T_c_w = o3d.core.Tensor(np.linalg.inv(T_w_c), o3d.core.float64)
+                blocks = volume.compute_unique_block_coordinates(
+                    depth_t, intrinsics, T_c_w, DEPTH_SCALE, DEPTH_TRUNC
+                )
+                volume.integrate(
+                    blocks, depth_t, color_t, intrinsics, intrinsics, T_c_w,
+                    DEPTH_SCALE, DEPTH_TRUNC, SDF_TRUNC / VOXEL_LENGTH,
+                )
                 integrated_in_seq += 1
                 matched_frames += 1
 
@@ -330,7 +350,10 @@ def main():
             print(f"  {seq_name}: zintegrowano {integrated_in_seq}/{len(depth_files)} klatek, pominięto: {skipped}")
 
             if integrated_in_seq > 0:
-                mesh = volume.extract_triangle_mesh()
+                # Domyślny próg wagi 3.0 wymaga >3 obserwacji voxela; przy kilku klatkach
+                # (tryb --test) mesh byłby pusty, więc obniżamy próg do n-1.
+                weight_thr = float(min(3.0, max(1.0, integrated_in_seq - 1)))
+                mesh = volume.extract_triangle_mesh(weight_threshold=weight_thr).to_legacy()
                 mesh.compute_vertex_normals()
                 mesh_path = DIR_TSDF_OUT / f"{model_key}_{seq_name}.ply"
                 o3d.io.write_triangle_mesh(str(mesh_path), mesh)
