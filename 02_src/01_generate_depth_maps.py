@@ -304,6 +304,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Inferencja map głębi MDE (ONNX) dla obrazów left_*.png")
     parser.add_argument("--step", type=int, default=1,
                         help="co która klatka w każdej sekwencji (np. 5 = co piąta); domyślnie wszystkie")
+    parser.add_argument("--skip-existing", action="store_true",
+                        help="pomiń klatki, dla których mapa głębi już istnieje (wznowienie przerwanego przebiegu)")
     parser.add_argument("--max-frames", type=int, default=None,
                         help="maks. liczba klatek na sekwencję (np. 3 do szybkiego testu)")
     parser.add_argument("--models", nargs="+", choices=list(MODELS_CONFIG), default=list(MODELS_CONFIG),
@@ -383,6 +385,7 @@ def main():
         infer_ms = []   # sam session.run (czas sieci)
         frame_ms = []   # cała klatka: wczytanie, przygotowanie, sieć, zapis
         gpu_mem_peak = gpu_mem_before
+        n_done = 0
 
         for idx, img_path in enumerate(image_paths, start=1):
             t_frame = time.perf_counter()
@@ -390,6 +393,8 @@ def main():
             out_dir = DIR_OUTPUT_DEPTH / model_key / seq_name
             out_dir.mkdir(parents=True, exist_ok=True)
             out_file = out_dir / f"{img_path.stem}.tif"
+            if args.skip_existing and out_file.exists():
+                continue  # wznowienie przerwanego przebiegu (np. Depth Pro ~2 min/klatkę na CPU)
 
             image = cv2.imread(str(img_path), cv2.IMREAD_UNCHANGED)
             if image is None:
@@ -440,8 +445,9 @@ def main():
             depth_map[ROI_ROWS[0]:ROI_ROWS[1], ROI_COLS[0]:ROI_COLS[1]] = depth_roi_resized
 
             cv2.imwrite(str(out_file), depth_map)
+            n_done += 1
 
-            if idx > WARMUP_FRAMES:
+            if n_done > WARMUP_FRAMES:  # licznik policzonych klatek, nie idx (działa też z --skip-existing)
                 infer_ms.append(infer_time_ms)
                 frame_ms.append((time.perf_counter() - t_frame) * 1000.0)
             if idx == WARMUP_FRAMES + 1 or idx % 20 == 0:
