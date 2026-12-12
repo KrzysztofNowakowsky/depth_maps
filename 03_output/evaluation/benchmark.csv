@@ -1,0 +1,5 @@
+model,provider,device,input_hw,frames_timed,infer_mean_ms,infer_median_ms,infer_p90_ms,frame_mean_ms,fps_infer,session_load_s,ram_process_mb,gpu_mem_model_mb
+unidepthv2,CPU,Apple M4,462x616,255,3018.9,2950.6,3327.3,3059.4,0.33,2.0,1162,
+depth_anything_v2,CPU,Apple M4,518x686,255,3746.3,3598.7,4228.8,3793.2,0.27,1.7,4822,
+metric3d_convnext_large,CPU,Apple M4,544x1216,255,2594.3,2561.5,2737.7,2642.5,0.39,3.4,3202,
+depth_pro,CPU,Apple M4,1536x1536,52,92641.0,91193.3,108298.4,92843.2,0.01,5.4,2209,
